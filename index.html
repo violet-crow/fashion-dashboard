@@ -3,7 +3,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-c9Bc+uHSk5/7Z7MDpHff9XWdfuzb09IvNRkZSmQVNg0='; style-src 'unsafe-inline'; img-src data: blob:; connect-src https://api.github.com; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-5/i4/Ijzr6DUjQkfbRRKWlSgUUEcwreDjTDwEuSBP00='; style-src 'unsafe-inline'; img-src data: blob:; connect-src https://api.github.com; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Wardrobe Tracker</title>
 <style>
@@ -30,7 +30,6 @@ button:hover{background:#eee8eb}
 .online-panel form,.sync-actions{display:flex;flex-wrap:wrap;align-items:end;gap:8px;margin-top:8px}
 .online-panel label{display:grid;gap:4px;min-width:0;max-width:100%}
 .online-panel input[type=password]{padding:8px;min-width:0;width:min(280px,100%);border:1px solid var(--line);border-radius:5px}
-.online-panel .remember-tab{display:flex;align-items:center;align-self:center;font-size:.87rem}
 .online-panel a{color:var(--accent)}
 .actions{display:flex;gap:8px;flex-wrap:wrap}
 .metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border:1px solid var(--line);background:var(--paper);border-radius:8px;margin:24px 0 18px}
@@ -124,12 +123,13 @@ footer{color:var(--quiet);padding:23px 0 29px;font-size:.84rem}
 <section id="online-panel" class="online-panel" aria-label="GitHub sync" hidden>
   <p id="sync-status" role="status">Connect to your private GitHub repository.</p>
   <form id="github-connect">
+    <button id="github-unlock" type="button" hidden>Unlock with passkey</button>
     <label>GitHub access token<input id="github-token" type="password" required autocomplete="off" autocapitalize="off" spellcheck="false"></label>
-    <label class="remember-tab"><input id="github-remember" type="checkbox"> Remember in this tab</label>
     <button type="submit">Connect GitHub</button>
   </form>
   <p id="github-help" class="meta"><a href="https://github.com/settings/personal-access-tokens/new?name=Fashion%20Dashboard&amp;contents=write" target="_blank" rel="noopener noreferrer">Create a fine-grained token</a>. Select only <strong>fashion-dashboard-data</strong> and set <strong>Contents</strong> to <strong>Read and write</strong>.</p>
-  <div id="sync-actions" class="sync-actions" hidden><button id="sync-now" type="button">Sync now</button><button id="github-disconnect" type="button">Disconnect</button></div>
+  <div id="sync-actions" class="sync-actions" hidden><button id="sync-now" type="button">Sync now</button><button id="github-save-passkey" type="button" hidden>Save connection with a passkey</button><button id="github-disconnect" type="button">Disconnect</button></div>
+  <div class="sync-actions"><button id="github-forget-passkey" type="button" hidden>Forget saved connection</button></div>
   <div id="sync-conflict" class="sync-actions" hidden><button id="sync-keep" type="button">Keep this device’s changes</button><button id="sync-use-remote" type="button">Use the GitHub copy</button></div>
 </section>
 <main hidden>
@@ -562,6 +562,76 @@ const GITHUB_WARDROBE_REPO = 'violet-crow/fashion-dashboard-data';
 const GITHUB_WARDROBE_FILE = 'wardrobe.json';
 const GITHUB_CATALOG_FILE = 'catalog.json';
 
+function wardrobePasskey() {
+  const key = 'fashion-dashboard.github-passkey.v1';
+  const available = location.protocol === 'https:' && window.isSecureContext &&
+    !!window.PublicKeyCredential && !!crypto.subtle;
+  const encode = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes)));
+  const decode = value => Uint8Array.from(atob(value), char => char.charCodeAt(0));
+  const random = length => crypto.getRandomValues(new Uint8Array(length));
+
+  function saved() {
+    try { return localStorage.getItem(key) !== null; } catch { return false; }
+  }
+
+  async function unlockKey(id, salt) {
+    const credential = await navigator.credentials.get({publicKey: {
+      challenge: random(32),
+      rpId: location.hostname,
+      allowCredentials: [{type: 'public-key', id}],
+      userVerification: 'required',
+      extensions: {prf: {eval: {first: salt}}}
+    }});
+    return credential?.getClientExtensionResults().prf?.results?.first;
+  }
+
+  function encryptionKey(secret, usage) {
+    if (secret?.byteLength !== 32) {
+      throw new DOMException('', 'NotSupportedError');
+    }
+    return crypto.subtle.importKey('raw', secret, 'AES-GCM', false, [usage]);
+  }
+
+  async function save(token) {
+    const salt = random(32);
+    let id, secret;
+    if (saved()) {
+      id = decode(JSON.parse(localStorage.getItem(key)).id);
+      secret = await unlockKey(id, salt);
+    } else {
+      const credential = await navigator.credentials.create({publicKey: {
+        challenge: random(32),
+        rp: {id: location.hostname, name: 'Fashion Dashboard'},
+        user: {id: random(32), name: 'Fashion Dashboard', displayName: 'Fashion Dashboard sync'},
+        pubKeyCredParams: [{type: 'public-key', alg: -7}, {type: 'public-key', alg: -257}],
+        authenticatorSelection: {residentKey: 'preferred', userVerification: 'required'},
+        extensions: {prf: {eval: {first: salt}}}
+      }});
+      if (!credential) throw new DOMException('', 'NotAllowedError');
+      id = credential.rawId;
+      const prf = credential.getClientExtensionResults().prf;
+      // Some authenticators can evaluate the PRF only when using a passkey.
+      secret = prf?.results?.first ?? (prf?.enabled ? await unlockKey(id, salt) : undefined);
+    }
+    const secretKey = await encryptionKey(secret, 'encrypt');
+    const iv = random(12);
+    const ciphertext = await crypto.subtle.encrypt({name: 'AES-GCM', iv}, secretKey, new TextEncoder().encode(token));
+    localStorage.setItem(key, JSON.stringify({
+      id: encode(id), salt: encode(salt), iv: encode(iv), ciphertext: encode(ciphertext)
+    }));
+  }
+
+  async function unlock() {
+    const record = JSON.parse(localStorage.getItem(key));
+    const secret = await unlockKey(decode(record.id), decode(record.salt));
+    const secretKey = await encryptionKey(secret, 'decrypt');
+    const token = await crypto.subtle.decrypt({name: 'AES-GCM', iv: decode(record.iv)}, secretKey, decode(record.ciphertext));
+    return new TextDecoder().decode(token);
+  }
+
+  return {available, key, saved, save, unlock, forget: () => localStorage.removeItem(key)};
+}
+
 function githubWardrobeStore(token, fetcher = fetch) {
   const root = `https://api.github.com/repos/${GITHUB_WARDROBE_REPO}`;
   const decoder = new TextDecoder('utf-8', {fatal: true});
@@ -667,17 +737,54 @@ function startWardrobeSync({configure, apply, snapshot}) {
   const form = get('github-connect');
   const status = get('sync-status');
   const main = document.querySelector('main');
-  const tokenKey = 'fashion-dashboard.github-tab';
+  const legacyTokenKey = 'fashion-dashboard.github-tab';
+  const passkey = wardrobePasskey();
   const draftKey = 'fashion-dashboard.sync-draft';
   const restoreDraft = () => {
     try { return JSON.parse(sessionStorage.getItem(draftKey)); } catch { return null; }
   };
   let pending = restoreDraft();
   let store;
+  let activeToken;
+  let unlockedWithPasskey = false;
   let revision = null;
   let conflict = null;
   let busy = false;
   let timer;
+
+  function updatePasskeyButtons() {
+    const saved = passkey.saved();
+    const save = get('github-save-passkey');
+    save.hidden = !passkey.available || (saved && unlockedWithPasskey);
+    save.textContent = saved ? 'Update saved connection' : 'Save connection with a passkey';
+    get('github-unlock').hidden = !passkey.available || !saved;
+    get('github-forget-passkey').hidden = !saved;
+    get('github-disconnect').textContent = saved ? 'Lock dashboard' : 'Disconnect';
+  }
+
+  function discardLegacyToken() {
+    try { sessionStorage.removeItem(legacyTokenKey); } catch { /* Browser storage may be disabled. */ }
+  }
+
+  async function usePasskey(operation, message) {
+    if (!passkey.available || busy) return;
+    busy = true;
+    status.textContent = message;
+    try {
+      return await operation();
+    } catch (error) {
+      if (error.name === 'NotAllowedError') {
+        status.textContent = 'The passkey prompt was canceled or timed out. Try again.';
+      } else if (error.name === 'NotSupportedError') {
+        status.textContent = 'This passkey cannot protect a saved connection. Try another passkey or use your token.';
+      } else {
+        status.textContent = 'The passkey could not be used. Try again or connect with your token.';
+      }
+    } finally {
+      busy = false;
+      if (pending) queue();
+    }
+  }
 
   function updateDraft(value) {
     pending = value;
@@ -740,7 +847,7 @@ function startWardrobeSync({configure, apply, snapshot}) {
     }
   }
 
-  async function connect(token, remember) {
+  async function connect(token, fromPasskey = false) {
     if (!/^github_pat_[A-Za-z0-9_]{20,}$/.test(token)) {
       status.textContent = 'Enter a GitHub fine-grained personal access token.';
       return;
@@ -755,12 +862,12 @@ function startWardrobeSync({configure, apply, snapshot}) {
       if (!seed.content) throw new Error('The private wardrobe catalog has not been uploaded yet.');
       configure(JSON.parse(seed.content), pending?.content ?? remote.content);
       store = candidate;
+      activeToken = token;
+      unlockedWithPasskey = fromPasskey;
       revision = remote.sha;
       get('github-token').value = '';
-      try {
-        if (remember) sessionStorage.setItem(tokenKey, token);
-        else sessionStorage.removeItem(tokenKey);
-      } catch { /* Connecting does not require local browser storage. */ }
+      if (fromPasskey) discardLegacyToken();
+      updatePasskeyButtons();
       main.hidden = false;
       get('tracker-actions').hidden = false;
       form.hidden = true;
@@ -779,12 +886,38 @@ function startWardrobeSync({configure, apply, snapshot}) {
 
   form.addEventListener('submit', event => {
     event.preventDefault();
-    connect(get('github-token').value.trim(), get('github-remember').checked);
+    connect(get('github-token').value.trim());
+  });
+  get('github-save-passkey').addEventListener('click', () => {
+    if (!activeToken) return;
+    usePasskey(async () => {
+      await passkey.save(activeToken);
+      discardLegacyToken();
+      unlockedWithPasskey = true;
+      updatePasskeyButtons();
+      status.textContent = 'Connection saved in this browser. Use your passkey to unlock it next time.';
+    }, 'Follow your browser’s passkey prompt to save the connection.');
+  });
+  get('github-unlock').addEventListener('click', async () => {
+    const token = await usePasskey(passkey.unlock, 'Use your passkey to unlock GitHub sync.');
+    if (token) await connect(token, true);
+  });
+  get('github-forget-passkey').addEventListener('click', () => {
+    if (busy) return;
+    try {
+      passkey.forget();
+      discardLegacyToken();
+      unlockedWithPasskey = false;
+      updatePasskeyButtons();
+      status.textContent = 'Saved connection removed from this browser.';
+    } catch {
+      status.textContent = 'Could not remove the saved connection. Try again or clear this site’s data.';
+    }
   });
   get('sync-now').addEventListener('click', sync);
   get('github-disconnect').addEventListener('click', () => {
     if (pending || busy) return;
-    try { sessionStorage.removeItem(tokenKey); } catch { /* The token still leaves memory on reload. */ }
+    discardLegacyToken();
     location.reload();
   });
   get('sync-keep').addEventListener('click', () => {
@@ -805,6 +938,9 @@ function startWardrobeSync({configure, apply, snapshot}) {
   });
   addEventListener('online', sync);
   addEventListener('pageshow', sync);
+  addEventListener('storage', event => {
+    if (event.key === passkey.key || event.key === null) updatePasskeyButtons();
+  });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) sync(); });
   setInterval(() => { if (!document.hidden) sync(); }, 45000);
   addEventListener('beforeunload', event => {
@@ -813,9 +949,11 @@ function startWardrobeSync({configure, apply, snapshot}) {
     event.returnValue = '';
   });
   get('online-panel').hidden = false;
+  updatePasskeyButtons();
+  if (passkey.available && passkey.saved()) status.textContent = 'Unlock your saved GitHub connection.';
   try {
-    const savedToken = sessionStorage.getItem(tokenKey);
-    if (savedToken) connect(savedToken, true);
+    const legacyToken = sessionStorage.getItem(legacyTokenKey);
+    if (legacyToken && !passkey.saved()) connect(legacyToken);
   } catch { /* The connection form remains available. */ }
 
   return () => {
